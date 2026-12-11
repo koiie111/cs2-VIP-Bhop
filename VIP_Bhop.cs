@@ -8,6 +8,7 @@ using CounterStrikeSharp.API.Core.Capabilities;
 using CounterStrikeSharp.API.Modules.Admin;
 using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Cvars;
+using CounterStrikeSharp.API.Modules.Entities;
 using CounterStrikeSharp.API.Modules.Memory;
 using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
 using CounterStrikeSharp.API.Modules.Utils;
@@ -21,7 +22,7 @@ public class VIP_Bhop : BasePlugin
 {
     public override string ModuleAuthor => "thesamefabius, koiie111";
     public override string ModuleName => "[VIP] Bhop (native cvars)";
-    public override string ModuleVersion => "v2.6.2";
+    public override string ModuleVersion => "v2.6.3";
 
     private Bhop? _bhop;
     private IVipCoreApi? _api;
@@ -122,6 +123,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
     private BhopCvar _auto;
     private BhopCvar _enable;
     private bool _mapReady;
+    private bool _cvarAccessLost;
     private bool _seedClients = true;
     private bool _disposed;
     private int _round;
@@ -243,18 +245,59 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
 
     private void RefreshCvarPointers()
     {
-        _auto.SetAddress((bool*)Unsafe.AsPointer(ref _autoBhop!.GetPrimitiveValue<bool>()));
-        _enable.SetAddress((bool*)Unsafe.AsPointer(ref _enableBhop!.GetPrimitiveValue<bool>()));
+        var auto = GetTypedAddress(_autoBhop!);
+        var enable = GetTypedAddress(_enableBhop!);
+        _auto.SetAddress(auto);
+        _enable.SetAddress(enable);
+        _cvarAccessLost = false;
+    }
+
+    private static bool* GetTypedAddress(ConVar cvar) =>
+        (bool*)Unsafe.AsPointer(ref cvar.GetPrimitiveValue<bool>());
+
+    private bool TryRefreshTickCvarPointers(bool validateTypes = false)
+    {
+        bool* auto = null;
+        bool* enable = null;
+        Exception? error = null;
+        try
+        {
+            auto = (bool*)NativeAPI.GetConvarValueAddress(_autoBhop!.AccessIndex);
+            enable = (bool*)NativeAPI.GetConvarValueAddress(_enableBhop!.AccessIndex);
+            if (auto != null && enable != null)
+            {
+                // Both built-in types were checked at load. Recheck on map start or relocation.
+                if (validateTypes || auto != _auto.Address || enable != _enable.Address)
+                    RefreshCvarPointers();
+                _cvarAccessLost = false;
+                return true;
+            }
+        }
+        catch (Exception e)
+        {
+            error = e;
+        }
+
+        // A missing address may become available again. Keep its ownership information
+        // but only restore cvars whose address CounterStrikeSharp just confirmed.
+        if (auto != null && auto == _auto.Address) _auto.Restore();
+        if (enable != null && enable == _enable.Address) _enable.Restore();
+        if (!_cvarAccessLost)
+            _plugin.Logger.LogWarning(error, "[VIP Bhop] Paused server overrides until both cvar addresses are available");
+        _cvarAccessLost = true;
+        return false;
     }
 
     private void OnMapStart(string map)
     {
         if (!IsWorking) return;
-        RefreshCvarPointers();
-        _auto.Capture();
-        _enable.Capture();
         _mapReady = true;
         _seedClients = true;
+        if (!TryRefreshTickCvarPointers(validateTypes: true)) return;
+
+        RestoreCvars();
+        _auto.Capture();
+        _enable.Capture();
     }
 
     private void OnMapEnd()
@@ -421,7 +464,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
 
     private void OnTick()
     {
-        if (!_mapReady) return;
+        if (!_mapReady || !TryRefreshTickCvarPointers()) return;
         if (_seedClients)
         {
             // The engine's globals are available on the first tick, even when the
@@ -430,7 +473,6 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
             RefreshPlayers();
         }
 
-        RefreshCvarPointers();
         RestoreCvars();
         var baseChanged = _auto.Capture() | _enable.Capture();
         if (baseChanged)
@@ -442,7 +484,13 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
         ProcessActivations();
         SyncPendingClients();
         foreach (var slot in _candidates)
-            RefreshMovement(Utilities.GetPlayerFromSlot(slot), _states[slot]);
+        {
+            var state = _states[slot];
+            if (state.MaxSpeed > 0)
+                RefreshMovement(Utilities.GetPlayerFromSlot(slot), state);
+            else
+                RefreshUncappedMovement(state);
+        }
 
         if (_traceTicksLeft > 0) FlushTraceTick();
         if (_sample is { } sample && Server.TickCount - sample.StartTick >= HookSample.DurationTicks)
@@ -506,6 +554,48 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
         var pawnAddress = pawn.Handle;
         var servicesAddress = services.Handle;
         var pawnId = pawn.EntityHandle.Raw;
+        UpdateMovementIndex(state, controllerAddress, pawnAddress, servicesAddress, pawnId);
+
+        if (state.MaxSpeed > 0)
+            ClampSpeed(player, pawn, state);
+        else
+            state.WasGrounded = false;
+    }
+
+    private void RefreshUncappedMovement(PlayerState state)
+    {
+        // Resolve full handles each tick. The schema fields match the typed CSS properties,
+        // so the uncapped path can refresh the indexes without constructing entity wrappers.
+        if (state.ControllerId is not { } controllerId ||
+            EntitySystem.GetEntityByHandle(controllerId) is not { } controller || controller == IntPtr.Zero ||
+            Schema.GetRef<PlayerConnectedState>(controller, "CBasePlayerController", "m_iConnected") != PlayerConnectedState.Connected)
+        {
+            RemoveMovement(state);
+            return;
+        }
+
+        var pawnId = Schema.GetRef<uint>(controller, "CCSPlayerController", "m_hPlayerPawn");
+        if (EntitySystem.GetEntityByHandle(pawnId) is not { } pawn || pawn == IntPtr.Zero ||
+            Schema.GetRef<byte>(pawn, "CBaseEntity", "m_lifeState") != (byte)LifeState_t.LIFE_ALIVE)
+        {
+            RemoveMovement(state);
+            return;
+        }
+
+        var services = Schema.GetRef<IntPtr>(pawn, "CBasePlayerPawn", "m_pMovementServices");
+        if (services == IntPtr.Zero)
+        {
+            RemoveMovement(state);
+            return;
+        }
+
+        UpdateMovementIndex(state, controller, pawn, services, pawnId);
+        state.WasGrounded = false;
+    }
+
+    private void UpdateMovementIndex(PlayerState state, IntPtr controllerAddress, IntPtr pawnAddress,
+        IntPtr servicesAddress, uint pawnId)
+    {
         if (state.ControllerAddress != controllerAddress || state.PawnAddress != pawnAddress ||
             state.ServicesAddress != servicesAddress || state.PawnId != pawnId)
         {
@@ -518,11 +608,6 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
             _activePawns[pawnAddress] = state;
             _activeServices[servicesAddress] = state;
         }
-
-        if (state.MaxSpeed > 0)
-            ClampSpeed(player, pawn, state);
-        else
-            state.WasGrounded = false;
     }
 
     private HookResult ProcessUsercmdsPre(DynamicHook hook) =>
@@ -536,13 +621,17 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
     private HookResult PostThinkPre(DynamicHook hook) =>
         ApplyMovement(hook, _activePawns, HookEntry.PostThink);
 
+    // Equivalent to GetParam<IntPtr>(0) without looking up the known argument type.
+    private static IntPtr GetMovementAddress(DynamicHook hook) =>
+        NativeAPI.DynamicHookGetParam<IntPtr>(hook.Handle, (int)DataType.DATA_TYPE_POINTER, 0);
+
     private HookResult ApplyMovement(DynamicHook hook, Dictionary<IntPtr, PlayerState> active, HookEntry entry)
     {
-        if (!_mapReady) return HookResult.Continue;
+        if (!_mapReady || _cvarAccessLost) return HookResult.Continue;
         if (_sample != null || _traceLine != null)
             return ApplyMeasuredMovement(hook, active, entry);
 
-        if (active.Count != 0 && active.ContainsKey(hook.GetParam<IntPtr>(0)))
+        if (active.Count != 0 && active.ContainsKey(GetMovementAddress(hook)))
             ApplyVipCvars();
         else
             RestoreCvars();
@@ -553,7 +642,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
     {
         var sample = _sample;
         var start = sample != null ? Stopwatch.GetTimestamp() : 0;
-        var address = hook.GetParam<IntPtr>(0);
+        var address = GetMovementAddress(hook);
         var vip = active.ContainsKey(address);
         var slots = entry switch
         {
@@ -593,7 +682,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
 
     private void RestoreCvars()
     {
-        if ((_auto.Restore() | _enable.Restore()) && _sample is { } sample)
+        if (!_cvarAccessLost && (_auto.Restore() | _enable.Restore()) && _sample is { } sample)
             sample.Restores++;
     }
 
@@ -695,7 +784,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
 
         info.ReplyToCommand($"[VIP Bhop] {_plugin.ModuleVersion}, required hooks: {(IsWorking ? "OK" : "NOT INSTALLED")}, " +
             $"ProcessUsercmds: {(_processUsercmds != null ? "OK" : "NOT FOUND")}, PostThink: {(_postThink != null ? "OK" : "NOT FOUND")}");
-        if (_mapReady)
+        if (_mapReady && !_cvarAccessLost)
             info.ReplyToCommand($"[VIP Bhop] real values: {AutoBhopName}={_auto.Baseline} {EnableBhopName}={_enable.Baseline}, " +
                 $"current: {_auto.Current}/{_enable.Current}, flags: {_autoBhop?.Flags}/{_enableBhop?.Flags}");
 
@@ -833,10 +922,10 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
         if (_enableBhopFlags is { } enableFlags) RestoreReplicationFlag(_enableBhop!, enableFlags);
         if (!wasReady) return;
 
-        RefreshCvarPointers();
+        var pointersReady = TryRefreshTickCvarPointers();
         RestoreCvars();
-        var auto = _auto.Current ? "true" : "false";
-        var enable = _enable.Current ? "true" : "false";
+        var auto = (pointersReady ? _auto.Current : _auto.Baseline) ? "true" : "false";
+        var enable = (pointersReady ? _enable.Current : _enable.Baseline) ? "true" : "false";
         foreach (var player in Utilities.GetPlayers())
         {
             if (player is not { IsBot: false, IsHLTV: false }) continue;

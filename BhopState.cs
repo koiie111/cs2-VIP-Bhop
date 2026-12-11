@@ -8,6 +8,7 @@ internal unsafe struct BhopCvar
     private bool _overridden;
     public bool Baseline { get; private set; }
     public bool Current => *_address;
+    public bool* Address => _address;
 
     public void SetAddress(bool* address)
     {
