@@ -178,6 +178,15 @@ On a Mirage LAN server with 12 bots and no active VIPs, the median measured hand
 
 With one active VIP, 12 bots and `MaxSpeed = 125`, the median across three 45-second windows was **33.72 → 23.26 µs per tick**.
 
+### v2.6.3
+
+Windows LAN measurements on Mirage (CS2 1.41.9.9, CounterStrikeSharp 1.0.380) cover the managed bodies of OnTick, PostEntityThink, and the five movement hooks. The comparison with v2.6.2 uses the median of three 45-second windows per build. Sample and trace were off.
+
+- 12 bots with no active VIPs — **7.18 → 5.33 µs/tick (25.8% less)**.
+- 20 bots with synthetic Bhop enabled on one bot at MaxSpeed 180 — **29.01 → 26.60 µs/tick (8.3% less)**.
+
+Delayed activation now uses at most one entry per slot. After repeated grants and revocations across three rounds, CounterStrikeSharp retained 32 timer objects with v2.6.2 and zero with v2.6.3.
+
 ## Building from source
 
 ```bash
