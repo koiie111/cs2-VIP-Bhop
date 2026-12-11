@@ -10,7 +10,6 @@ using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Cvars;
 using CounterStrikeSharp.API.Modules.Memory;
 using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
-using CounterStrikeSharp.API.Modules.Timers;
 using CounterStrikeSharp.API.Modules.Utils;
 using Microsoft.Extensions.Logging;
 using VipCoreApi;
@@ -96,6 +95,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
 
     private readonly VIP_Bhop _plugin;
     private readonly PlayerState[] _states = new PlayerState[65];
+    private readonly BhopActivationQueue _activations;
 
     private readonly ConVar? _autoBhop;
     private readonly ConVar? _enableBhop;
@@ -142,6 +142,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
     public Bhop(VIP_Bhop plugin, IVipCoreApi api) : base(api)
     {
         _plugin = plugin;
+        _activations = new BhopActivationQueue(_states.Length);
         for (var i = 0; i < _states.Length; i++) _states[i] = new PlayerState();
 
         _autoBhop = ConVar.Find(AutoBhopName);
@@ -261,6 +262,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
         RestoreCvars();
         _mapReady = false;
         _round++;
+        _activations.Clear();
         StopTrace();
         _sampleRequested = false;
         _sample = null;
@@ -295,6 +297,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
     {
         if (!_mapReady || GetState(player) is not { } state) return;
         state.Generation++;
+        _activations.Cancel(player.Slot);
         state.Enabled = false;
         state.Active = false;
         UpdateEligibility(player.Slot, state);
@@ -313,9 +316,11 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
             RefreshPlayer(player, state, GetGameRules());
     }
 
-    private void RefreshPlayer(CCSPlayerController player, PlayerState state, CCSGameRules? rules)
+    private void RefreshPlayer(CCSPlayerController player, PlayerState state, CCSGameRules? rules, float? currentTime = null)
     {
+        var slot = player.Slot;
         var generation = ++state.Generation;
+        _activations.Cancel(slot);
         state.Enabled = IsClientVip(player) && PlayerHasFeature(player) &&
             GetPlayerFeatureState(player) == FeatureState.Enabled;
         state.Active = false;
@@ -323,18 +328,18 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
         {
             var settings = GetFeatureValue<BhopSettings>(player);
             state.MaxSpeed = settings.MaxSpeed;
+            var roundStart = rules.RoundStartTime;
             var delay = BhopActivation.Remaining(rules.WarmupPeriod, rules.FreezePeriod,
-                rules.RoundStartTime, Server.CurrentTime, settings.Timer);
+                roundStart, currentTime ?? Server.CurrentTime, settings.Timer);
             state.Active = delay == 0;
             if (delay is > 0)
             {
                 PrintToChat(player, GetTranslatedText("bhop.TimeToActivation", Math.Ceiling(delay.Value)));
-                var slot = player.Slot;
-                var round = _round;
-                _plugin.AddTimer(delay.Value, () => Activate(slot, state, round, generation), TimerFlags.STOP_ON_MAPCHANGE);
+                _activations.Schedule(slot, new PendingBhopActivation(
+                    state, _round, generation, roundStart + Math.Max(0, settings.Timer)));
             }
         }
-        UpdateEligibility(player.Slot, state);
+        UpdateEligibility(slot, state);
     }
 
     private void UpdateEligibility(int slot, PlayerState state)
@@ -361,6 +366,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
     {
         if ((uint)slot >= _states.Length || _disposed) return;
         var state = _states[slot];
+        _activations.Cancel(slot);
         if (state.PendingSync) _pendingSync.Remove(slot);
         _connected.Remove(slot);
         _candidates.Remove(slot);
@@ -433,6 +439,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
                 QueueSync(slot);
         }
 
+        ProcessActivations();
         SyncPendingClients();
         foreach (var slot in _candidates)
             RefreshMovement(Utilities.GetPlayerFromSlot(slot), _states[slot]);
@@ -732,6 +739,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
     {
         if (!_mapReady) return HookResult.Continue;
         _round++;
+        _activations.Clear();
         RefreshPlayers();
         return HookResult.Continue;
     }
@@ -753,14 +761,36 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
         }
     }
 
-    private void Activate(int slot, PlayerState state, int round, int generation)
+    private void ProcessActivations()
     {
-        if (!_mapReady || !PlayerState.IsCurrent(_states[slot], state, _round, round, generation) ||
+        if (!_activations.HasPending) return;
+        var now = Server.CurrentTime;
+        if (!_activations.IsDue(now)) return;
+
+        var rules = GetGameRules();
+        try
+        {
+            for (var slot = 0; slot < _states.Length; slot++)
+            {
+                if (_activations.TryTakeDue(slot, now, out var activation))
+                    Activate(slot, activation, rules, now);
+            }
+        }
+        finally
+        {
+            _activations.UpdateDeadline();
+        }
+    }
+
+    private void Activate(int slot, PendingBhopActivation activation, CCSGameRules? rules, float now)
+    {
+        var state = activation.State;
+        if (!PlayerState.IsCurrent(_states[slot], state, _round, activation.Round, activation.Generation) ||
             Utilities.GetPlayerFromSlot(slot) is not { IsValid: true, Connected: PlayerConnectedState.Connected } player ||
             state.ControllerId != player.EntityHandle.Raw)
             return;
 
-        RefreshPlayer(player, state, GetGameRules());
+        RefreshPlayer(player, state, rules, now);
         if (state.Active) PrintToChat(player, GetTranslatedText("bhop.Activated"));
     }
 
@@ -782,6 +812,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
         var wasReady = _mapReady;
         _mapReady = false;
         _disposed = true;
+        _activations.Clear();
         StopTrace();
         _sampleRequested = false;
         _sample = null;
