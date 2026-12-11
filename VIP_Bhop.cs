@@ -1,6 +1,5 @@
 using System.Numerics;
 using System.Diagnostics;
-using System.Runtime.CompilerServices;
 using System.Reflection;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
@@ -157,7 +156,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
 
         try
         {
-            RefreshCvarPointers();
+            if (!TryRefreshTickCvarPointers(validateTypes: true)) return;
             _auto.Capture();
             _enable.Capture();
 
@@ -243,47 +242,45 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
 
     internal bool IsWorking => !_disposed && _processMovement != null;
 
-    private void RefreshCvarPointers()
+    private static bool* GetTickAddress(ConVar cvar, bool* previous, bool validateType, ref Exception? error)
     {
-        var auto = GetTypedAddress(_autoBhop!);
-        var enable = GetTypedAddress(_enableBhop!);
-        _auto.SetAddress(auto);
-        _enable.SetAddress(enable);
-        _cvarAccessLost = false;
-    }
-
-    private static bool* GetTypedAddress(ConVar cvar) =>
-        (bool*)Unsafe.AsPointer(ref cvar.GetPrimitiveValue<bool>());
-
-    private bool TryRefreshTickCvarPointers(bool validateTypes = false)
-    {
-        bool* auto = null;
-        bool* enable = null;
-        Exception? error = null;
         try
         {
-            auto = (bool*)NativeAPI.GetConvarValueAddress(_autoBhop!.AccessIndex);
-            enable = (bool*)NativeAPI.GetConvarValueAddress(_enableBhop!.AccessIndex);
-            if (auto != null && enable != null)
-            {
-                // Both built-in types were checked at load. Recheck on map start or relocation.
-                if (validateTypes || auto != _auto.Address || enable != _enable.Address)
-                    RefreshCvarPointers();
-                _cvarAccessLost = false;
-                return true;
-            }
+            var address = (bool*)NativeAPI.GetConvarValueAddress(cvar.AccessIndex);
+            if (address != null && (validateType || address != previous) && cvar.Type != ConVarType.Bool)
+                return null;
+            return address;
         }
         catch (Exception e)
         {
-            error = e;
+            error ??= e;
+            return null;
+        }
+    }
+
+    private bool TryRefreshTickCvarPointers(bool validateTypes = false)
+    {
+        // A failed map-start check must be retried even if the addresses did not change.
+        validateTypes |= _cvarAccessLost;
+        Exception? error = null;
+        var auto = GetTickAddress(_autoBhop!, _auto.Address, validateTypes, ref error);
+        var enable = GetTickAddress(_enableBhop!, _enable.Address, validateTypes, ref error);
+        if (auto != null && enable != null)
+        {
+            if (auto != _auto.Address) _auto.SetAddress(auto);
+            if (enable != _enable.Address) _enable.SetAddress(enable);
+            _cvarAccessLost = false;
+            return true;
         }
 
         // A missing address may become available again. Keep its ownership information
         // but only restore cvars whose address CounterStrikeSharp just confirmed.
         if (auto != null && auto == _auto.Address) _auto.Restore();
         if (enable != null && enable == _enable.Address) _enable.Restore();
-        if (!_cvarAccessLost)
-            _plugin.Logger.LogWarning(error, "[VIP Bhop] Paused server overrides until both cvar addresses are available");
+        if (!IsWorking)
+            _plugin.Logger.LogError(error, "[VIP Bhop] Cannot access both bhop cvars as booleans");
+        else if (!_cvarAccessLost)
+            _plugin.Logger.LogWarning(error, "[VIP Bhop] Paused server overrides until both boolean cvars are available");
         _cvarAccessLost = true;
         return false;
     }
