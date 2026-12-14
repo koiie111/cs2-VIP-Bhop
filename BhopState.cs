@@ -8,6 +8,7 @@ internal unsafe struct BhopCvar
     private bool _overridden;
     public bool Baseline { get; private set; }
     public bool Current => *_address;
+    public bool* Address => _address;
 
     public void SetAddress(bool* address)
     {
@@ -94,6 +95,63 @@ internal static class BhopActivation
         if (warmup) return 0;
         if (frozen) return null;
         return Math.Max(0, roundStart + Math.Max(0, timer) - now);
+    }
+}
+
+internal readonly record struct PendingBhopActivation(PlayerState State, int Round, int Generation, float Deadline);
+
+internal sealed class BhopActivationQueue(int slots)
+{
+    private readonly PendingBhopActivation?[] _pending = new PendingBhopActivation?[slots];
+    private float? _nextDeadline;
+
+    public bool HasPending => _nextDeadline.HasValue;
+    public bool IsDue(float now) => _nextDeadline is { } deadline && now >= deadline;
+
+    public void Schedule(int slot, PendingBhopActivation activation)
+    {
+        Cancel(slot);
+        _pending[slot] = activation;
+        if (_nextDeadline is not { } next || activation.Deadline < next)
+            _nextDeadline = activation.Deadline;
+    }
+
+    public void Cancel(int slot)
+    {
+        if (_pending[slot] is not { } pending) return;
+        _pending[slot] = null;
+        if (pending.Deadline == _nextDeadline)
+            UpdateDeadline();
+    }
+
+    // The caller refreshes the deadline once after taking the whole batch.
+    public bool TryTakeDue(int slot, float now, out PendingBhopActivation activation)
+    {
+        if (_pending[slot] is { } pending && now >= pending.Deadline)
+        {
+            _pending[slot] = null;
+            activation = pending;
+            return true;
+        }
+
+        activation = default;
+        return false;
+    }
+
+    public void UpdateDeadline()
+    {
+        _nextDeadline = null;
+        foreach (var pending in _pending)
+        {
+            if (pending is { } entry && (_nextDeadline is not { } next || entry.Deadline < next))
+                _nextDeadline = entry.Deadline;
+        }
+    }
+
+    public void Clear()
+    {
+        Array.Clear(_pending);
+        _nextDeadline = null;
     }
 }
 

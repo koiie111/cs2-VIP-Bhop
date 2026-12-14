@@ -3,6 +3,7 @@ using VIP_Bhop;
 CheckCvars();
 CheckReplication();
 CheckTimers();
+CheckActivationQueue();
 CheckSpeed();
 Console.WriteLine("VIP-Bhop regression checks passed.");
 
@@ -97,6 +98,55 @@ static void CheckTimers()
     Check(!PlayerState.IsCurrent(slot, slot, 2, 1, 0), "Old round");
     slot.Generation++;
     Check(!PlayerState.IsCurrent(slot, slot, 1, 1, 0), "Old entitlement");
+}
+
+static void CheckActivationQueue()
+{
+    const int slots = 65;
+    var queue = new BhopActivationQueue(slots);
+    var state = new PlayerState();
+    var first = new PendingBhopActivation(state, 1, 0, 10);
+    Check(!queue.HasPending && !queue.IsDue(10), "Empty scheduler");
+    queue.Schedule(0, first);
+    queue.Schedule(1, first with { Deadline = 20 });
+    Check(!queue.IsDue(9.999f) && queue.IsDue(10), "Wait until the game clock reaches the deadline");
+    Check(!queue.TryTakeDue(0, 9.999f, out _), "Never take an early activation");
+    queue.Schedule(0, first with { Deadline = 30 });
+    Check(!queue.IsDue(19) && queue.IsDue(20), "Replacement moves the earliest deadline");
+    queue.Cancel(1);
+    Check(!queue.IsDue(20) && queue.IsDue(30), "Cancellation updates the earliest deadline");
+    Check(queue.TryTakeDue(0, 30, out var activation) && activation.Deadline == 30, "Take the replacement once");
+    Check(!queue.TryTakeDue(0, 30, out _), "Completed activation cannot fire twice");
+    queue.Schedule(0, activation with { Deadline = 40 });
+    queue.UpdateDeadline();
+    Check(!queue.IsDue(39) && queue.IsDue(40), "Taking a batch preserves a rescheduled activation");
+
+    for (var generation = 0; generation < 1_000; generation++)
+    {
+        for (var slot = 0; slot < slots; slot++)
+        {
+            queue.Schedule(slot, first with { Generation = generation });
+            if ((slot & 1) == 0) queue.Cancel(slot);
+        }
+    }
+
+    var due = 0;
+    for (var slot = 0; slot < slots; slot++)
+    {
+        if (!queue.TryTakeDue(slot, 10, out activation)) continue;
+        Check(activation.Generation == 999, "Each slot retains only the latest activation");
+        due++;
+    }
+
+    Check(due == slots / 2, "All due slots are taken exactly once");
+    queue.UpdateDeadline();
+    Check(!queue.HasPending, "No deadline remains after draining the batch");
+    for (var slot = 0; slot < slots; slot++) queue.Schedule(slot, first);
+    for (var slot = 0; slot < slots; slot++)
+        Check(queue.TryTakeDue(slot, 10, out _), "A full simultaneous batch fits");
+    queue.Schedule(0, first);
+    queue.Clear();
+    Check(!queue.HasPending && !queue.TryTakeDue(0, 10, out _), "Map and round reset drop pending activations");
 }
 
 static void CheckSpeed()
