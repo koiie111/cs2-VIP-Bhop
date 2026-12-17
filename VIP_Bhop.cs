@@ -21,7 +21,7 @@ public class VIP_Bhop : BasePlugin
 {
     public override string ModuleAuthor => "thesamefabius, koiie111";
     public override string ModuleName => "[VIP] Bhop (native cvars)";
-    public override string ModuleVersion => "v2.6.3";
+    public override string ModuleVersion => "v2.6.4";
 
     private Bhop? _bhop;
     private IVipCoreApi? _api;
@@ -374,7 +374,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
             state.Active = delay == 0;
             if (delay is > 0)
             {
-                PrintToChat(player, GetTranslatedText("bhop.TimeToActivation", Math.Ceiling(delay.Value)));
+                player.PrintToChat(GetTranslatedText("vip.Prefix") + " " + GetTranslatedText("bhop.TimeToActivation", Math.Ceiling(delay.Value)));
                 _activations.Schedule(slot, new PendingBhopActivation(
                     state, _round, generation, roundStart + Math.Max(0, settings.Timer)));
             }
@@ -877,7 +877,7 @@ public unsafe class Bhop : VipFeatureBase, IDisposable
             return;
 
         RefreshPlayer(player, state, rules, now);
-        if (state.Active) PrintToChat(player, GetTranslatedText("bhop.Activated"));
+        if (state.Active) player.PrintToChat(GetTranslatedText("vip.Prefix") + " " + GetTranslatedText("bhop.Activated"));
     }
 
     private static CCSGameRules? GetGameRules()
